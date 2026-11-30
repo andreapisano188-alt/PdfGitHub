@@ -19,6 +19,8 @@ import kotlinx.coroutines.withContext
 import kotlin.math.max
 import kotlin.math.min
 
+enum class EditTool { NONE, HIGHLIGHT, UNDERLINE, STRIKE, NOTE }
+
 class PdfViewModel(app: Application) : AndroidViewModel(app) {
 
     val engine = PdfEngine(app)
@@ -35,11 +37,25 @@ class PdfViewModel(app: Application) : AndroidViewModel(app) {
     var zoom by mutableFloatStateOf(1f)
         private set
 
+    var activeTool by mutableStateOf(EditTool.NONE)
+        private set
+
     val marks = mutableStateListOf<Mark>()
+    val notes = mutableStateListOf<TextNote>()
+
     var selection by mutableStateOf<Selection?>(null)
         private set
     var selectedMarkId by mutableStateOf<Long?>(null)
         private set
+    var selectedNoteId by mutableStateOf<Long?>(null)
+        private set
+
+    // Stato per il dialogo di creazione/modifica nota
+    var pendingNoteTarget by mutableStateOf<Triple<Int, Float, Float>?>(null)
+        private set
+    var editingNote by mutableStateOf<TextNote?>(null)
+        private set
+
     var hits by mutableStateOf<List<Hit>>(emptyList())
         private set
     var hitIndex by mutableIntStateOf(0)
@@ -53,7 +69,10 @@ class PdfViewModel(app: Application) : AndroidViewModel(app) {
         openJob?.cancel()
         openJob = viewModelScope.launch {
             loading = true
-            marks.clear(); selection = null; selectedMarkId = null
+            marks.clear(); notes.clear(); selection = null
+            selectedMarkId = null; selectedNoteId = null
+            pendingNoteTarget = null; editingNote = null
+            activeTool = EditTool.NONE
             hits = emptyList(); hitIndex = 0; texts = null; pageSizes = emptyList(); zoom = 1f
             try {
                 engine.open(uri)
@@ -69,7 +88,7 @@ class PdfViewModel(app: Application) : AndroidViewModel(app) {
                 texts = engine.extractText()
             } catch (e: Exception) {
                 texts = emptyList()
-                message = "Testo non disponibile: ricerca e selezione disattivate"
+                message = "Testo non selezionabile (PDF scansionato): puoi comunque aggiungere note e fare zoom"
             }
         }
     }
@@ -77,8 +96,8 @@ class PdfViewModel(app: Application) : AndroidViewModel(app) {
     fun save(uri: Uri) {
         viewModelScope.launch {
             try {
-                engine.save(marks.toList(), uri)
-                message = "PDF salvato"
+                engine.save(marks.toList(), notes.toList(), uri)
+                message = "PDF salvato con annotazioni"
             } catch (e: Exception) {
                 message = "Salvataggio non riuscito (${e.message ?: "errore"})"
             }
@@ -91,8 +110,22 @@ class PdfViewModel(app: Application) : AndroidViewModel(app) {
             ?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
     } catch (e: Exception) { null }
 
-    // ---------- zoom ----------
-    fun zoomBy(d: Float) { zoom = (zoom + d).coerceIn(1f, 2f) }
+    // ---------- zoom (anche pinch-to-zoom con due dita) ----------
+    fun setZoomClamped(newZoom: Float) {
+        zoom = newZoom.coerceIn(1f, 3.5f)
+    }
+
+    fun zoomBy(d: Float) {
+        setZoomClamped(zoom + d)
+    }
+
+    // ---------- strumenti ----------
+    fun selectTool(tool: EditTool) {
+        activeTool = if (activeTool == tool) EditTool.NONE else tool
+        selection = null
+        selectedMarkId = null
+        selectedNoteId = null
+    }
 
     // ---------- ricerca ----------
     fun search(q: String) {
@@ -122,7 +155,7 @@ class PdfViewModel(app: Application) : AndroidViewModel(app) {
             val d = dx * dx + dy * dy * 4f
             if (d < bestD) { bestD = d; best = i }
         }
-        return if (best >= 0) best else null
+        return if (best >= 0 && bestD < 2500f) best else null
     }
 
     private fun makeSelection(pt: PageText, page: Int, aLo: Int, aHi: Int, focus: Int): Selection {
@@ -131,7 +164,7 @@ class PdfViewModel(app: Application) : AndroidViewModel(app) {
         return Selection(page, aLo, aHi, focus, mergeRects(pt.rects.subList(lo, hi + 1)))
     }
 
-    /** Tocco lungo: seleziona la parola sotto il dito. */
+    /** Inizia selezione (sia con tocco lungo che trascinando subito se uno strumento testo è attivo). */
     fun startSelection(page: Int, x: Float, y: Float) {
         val pt = texts?.getOrNull(page) ?: return
         val i = nearest(pt, x, y) ?: return
@@ -140,6 +173,7 @@ class PdfViewModel(app: Application) : AndroidViewModel(app) {
         while (lo > 0 && !pt.text[lo - 1].isWhitespace()) lo--
         while (hi < pt.text.length - 1 && !pt.text[hi + 1].isWhitespace()) hi++
         selectedMarkId = null
+        selectedNoteId = null
         selection = makeSelection(pt, page, lo, hi, i)
     }
 
@@ -152,20 +186,95 @@ class PdfViewModel(app: Application) : AndroidViewModel(app) {
         selection = makeSelection(pt, page, s.anchorLo, s.anchorHi, i)
     }
 
+    /** Se è attivo Evidenzia/Sottolinea/Barra, applica subito al termine del trascinamento. */
+    fun finishDragSelection() {
+        val s = selection ?: return
+        val autoType = when (activeTool) {
+            EditTool.HIGHLIGHT -> MarkType.HIGHLIGHT
+            EditTool.UNDERLINE -> MarkType.UNDERLINE
+            EditTool.STRIKE -> MarkType.STRIKE
+            else -> null
+        }
+        if (autoType != null) {
+            if (s.rects.isNotEmpty()) marks.add(Mark(nextId++, s.page, autoType, s.rects))
+            selection = null
+        }
+    }
+
     fun applySelection(type: MarkType) {
         val s = selection ?: return
         if (s.rects.isNotEmpty()) marks.add(Mark(nextId++, s.page, type, s.rects))
         selection = null
     }
 
-    fun clearSelection() { selection = null; selectedMarkId = null }
+    fun clearSelection() {
+        selection = null
+        selectedMarkId = null
+        selectedNoteId = null
+    }
 
+    // ---------- tocco su pagina (aggiunta note o selezione annotazioni esistenti) ----------
     fun onTap(page: Int, x: Float, y: Float) {
         selection = null
+        if (activeTool == EditTool.NOTE) {
+            pendingNoteTarget = Triple(page, x, y)
+            return
+        }
+
+        // Controlla se hai toccato una nota esistente
+        val hitNote = notes.lastOrNull { n ->
+            n.page == page && x in (n.x - 12f)..(n.x + 160f) && y in (n.y - 24f)..(n.y + 36f)
+        }
+        if (hitNote != null) {
+            selectedNoteId = hitNote.id
+            selectedMarkId = null
+            return
+        }
+
+        // Controlla se hai toccato una sottolineatura / evidenziazione esistente
         val m = marks.lastOrNull { mk ->
-            mk.page == page && mk.rects.any { r -> RectF(r).apply { inset(-3f, -3f) }.contains(x, y) }
+            mk.page == page && mk.rects.any { r -> RectF(r).apply { inset(-6f, -6f) }.contains(x, y) }
         }
         selectedMarkId = m?.id
+        selectedNoteId = null
+    }
+
+    fun confirmNewNote(text: String) {
+        val target = pendingNoteTarget
+        pendingNoteTarget = null
+        val clean = text.trim()
+        if (target != null && clean.isNotEmpty()) {
+            notes.add(TextNote(nextId++, target.first, target.second, target.third, clean))
+        }
+    }
+
+    fun dismissNewNote() {
+        pendingNoteTarget = null
+    }
+
+    fun startEditSelectedNote() {
+        val id = selectedNoteId ?: return
+        editingNote = notes.firstOrNull { it.id == id }
+    }
+
+    fun confirmEditNote(newText: String) {
+        val current = editingNote
+        editingNote = null
+        val clean = newText.trim()
+        if (current != null && clean.isNotEmpty()) {
+            val idx = notes.indexOfFirst { it.id == current.id }
+            if (idx >= 0) notes[idx] = current.copy(text = clean)
+        }
+    }
+
+    fun dismissEditNote() {
+        editingNote = null
+    }
+
+    fun removeSelectedNote() {
+        val id = selectedNoteId ?: return
+        notes.removeAll { it.id == id }
+        selectedNoteId = null
     }
 
     fun removeSelectedMark() {

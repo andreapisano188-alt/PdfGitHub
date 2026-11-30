@@ -9,6 +9,15 @@ enum class MarkType { HIGHLIGHT, UNDERLINE, STRIKE }
 /** Un segno (evidenziato / sottolineato / barrato). Coordinate in punti PDF, origine in alto a sinistra. */
 data class Mark(val id: Long, val page: Int, val type: MarkType, val rects: List<RectF>)
 
+/** Nota testuale aggiunta dall'utente su una pagina (x, y in punti PDF). */
+data class TextNote(
+    val id: Long,
+    val page: Int,
+    val x: Float,
+    val y: Float,
+    val text: String
+)
+
 /** Testo di una pagina: rects[i] è il riquadro del carattere text[i] (vuoto per gli spazi sintetici). */
 class PageText(val text: String, val rects: List<RectF>)
 
